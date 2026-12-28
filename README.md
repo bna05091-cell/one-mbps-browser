@@ -47,6 +47,7 @@ YouTube 같은 웹사이트의 HLS(`.m3u8`) / DASH(`.mpd`) 영상 스트림을 �
 ## 🏗️ 빌드 (GitHub Actions)
 
 - 순수 Java + Android SDK (AndroidX/외부 라이브러리 없음), AGP `8.5.2` / Gradle `8.7` / JDK 17 / `compileSdk 34` · `minSdk 24` · `targetSdk 34`.
+- 워크플로 파일은 저장소 루트의 `github-actions-build-apk.yml` 에 본문이 들어 있습니다. GitHub 웹에서 `Add file → Create new file` 로 파일 이름을 `.github/workflows/build-apk.yml` 로 하고 이 파일의 내용을 붙여넣어 주세요(또는 `workflows` 권한이 있는 계정으로 `git mv github-actions-build-apk.yml .github/workflows/build-apk.yml` 후 커밋).
 - `.github/workflows/build-apk.yml`: `main` 푸시 또는 수동 실행(`workflow_dispatch`) 시
   1. `node --check`로 `filter.js` 문법 검사
   2. `gradle --no-daemon assembleDebug`
@@ -62,7 +63,7 @@ app/src/main/
 ├─ assets/filter.js                            # HLS/DASH 저화질 필터 (주입용)
 ├─ assets/home.html                            # 내장 시작 페이지
 └─ res/                                        # 다크 테마 UI, 아이콘, 런처 아이콘
-.github/workflows/build-apk.yml
+github-actions-build-apk.yml                    # → .github/workflows/build-apk.yml 로 복사할 워크플로
 ```
 
 ## ⚠️ 한계
