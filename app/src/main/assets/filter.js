@@ -1,5 +1,5 @@
 /*!
- * 1Mbps Browser — auto low-quality stream filter (assets/filter.js) v1.0.0
+ * 1Mbps Browser — auto low-quality stream filter (assets/filter.js) v1.1.0
  *
  * Injected into every page by the Android app (MainActivity). Pure ES5, no
  * external dependencies, and strictly fail-safe: any error or unexpected
@@ -18,6 +18,11 @@
  *   window.__ONEMBPS_SET__(enabled, maxHeight, maxBps)
  *   window.__ONEMBPS_SETTINGS__  { enabled, height, maxBps }
  *   window.__ONEMBPS_COUNT__     number of manifests filtered on this page
+ *
+ * Page → app bridge (window.AndroidBridge, provided by the Android app):
+ *   onMediaDetected(url, kind)             media stream URL seen (hls/dash/mp4/webm/mov)
+ *   onHlsVariants(masterUrl, variantsJson) every variant of an HLS master playlist
+ *   onVideoPlay(src, preview)              a <video> element started playing
  */
 (function () {
   'use strict';
@@ -50,6 +55,39 @@
   function bumpCount() {
     try {
       root.__ONEMBPS_COUNT__ = (root.__ONEMBPS_COUNT__ || 0) + 1;
+    } catch (e) {}
+  }
+
+  // ---------- Android bridge (media detection) ----------
+  function getBridge() {
+    try {
+      if (isBrowser && window.AndroidBridge) return window.AndroidBridge;
+    } catch (e) {}
+    return null;
+  }
+
+  function reportMedia(url, kind) {
+    try {
+      var b = getBridge();
+      if (!b || !url) return;
+      if (typeof b.onMediaDetected === 'function') b.onMediaDetected(String(url), String(kind || 'net'));
+    } catch (e) {}
+  }
+
+  function reportVariants(masterUrl, variants) {
+    try {
+      var b = getBridge();
+      if (!b || !masterUrl || !variants) return;
+      if (typeof JSON === 'undefined' || typeof JSON.stringify !== 'function') return;
+      if (typeof b.onHlsVariants === 'function') b.onHlsVariants(String(masterUrl), JSON.stringify(variants));
+    } catch (e) {}
+  }
+
+  function reportVideoPlay(src, preview) {
+    try {
+      var b = getBridge();
+      if (!b) return;
+      if (typeof b.onVideoPlay === 'function') b.onVideoPlay(String(src || ''), !!preview);
     } catch (e) {}
   }
 
@@ -331,6 +369,103 @@
       s.indexOf('dash+xml') !== -1 || s.indexOf('vnd.apple') !== -1;
   }
 
+  // ---------- media URL / HLS variant detection (for Android bridge) ----------
+  function looksLikeMediaUrl(url) {
+    if (!url) return false;
+    var u = absoluteUrl(url).toLowerCase();
+    if (u.indexOf('blob:') === 0 || u.indexOf('data:') === 0) return false;
+    if (/\.(m3u8|mpd|mp4|m4v|webm|mov)(?:$|[?#])/.test(u)) return true;
+    if (/[?&](?:format|type|ext|output)=(?:m3u8|mpd|mp4)(?:&|#|$)/.test(u)) return true;
+    return false;
+  }
+
+  function mediaKind(url) {
+    if (!url) return '';
+    var u = absoluteUrl(url).toLowerCase();
+    if (/\.m3u8(?:$|[?#])/.test(u) || /[?&](?:format|type|ext|output)=m3u8(?:&|#|$)/.test(u)) return 'hls';
+    if (/\.mpd(?:$|[?#])/.test(u) || /[?&](?:format|type|ext|output)=mpd(?:&|#|$)/.test(u)) return 'dash';
+    if (/\.(?:mp4|m4v)(?:$|[?#])/.test(u) || /[?&](?:format|type|ext|output)=mp4(?:&|#|$)/.test(u)) return 'mp4';
+    if (/\.webm(?:$|[?#])/.test(u)) return 'webm';
+    if (/\.mov(?:$|[?#])/.test(u)) return 'mov';
+    return '';
+  }
+
+  function mediaKindFromContentType(ct) {
+    if (!ct) return '';
+    var s = String(ct).toLowerCase();
+    if (s.indexOf('mpegurl') !== -1 || s.indexOf('m3u8') !== -1 || s.indexOf('vnd.apple') !== -1) return 'hls';
+    if (s.indexOf('dash+xml') !== -1) return 'dash';
+    if (s.indexOf('video/mp4') !== -1) return 'mp4';
+    if (s.indexOf('video/webm') !== -1) return 'webm';
+    if (s.indexOf('video/quicktime') !== -1) return 'mov';
+    if (s.indexOf('video/') === 0) return 'video';
+    return '';
+  }
+
+  function resolveUrl(uri, base) {
+    try {
+      var b = base || (typeof location !== 'undefined' && location ? location.href : undefined);
+      return new URL(String(uri), b).href;
+    } catch (e) {
+      try { return absoluteUrl(uri); } catch (e2) { return String(uri || ''); }
+    }
+  }
+
+  // Parses ALL variants of an HLS master playlist (no filtering) so the
+  // Android player can offer real quality buttons.
+  function parseHlsVariants(text, baseUrl) {
+    var out = [];
+    if (typeof text !== 'string' || text.indexOf('#EXT-X-STREAM-INF') === -1) return out;
+    var lines = text.split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (line.lastIndexOf('#EXT-X-STREAM-INF', 0) !== 0) continue;
+      var colon = line.indexOf(':');
+      var attrs = parseAttributeList(colon === -1 ? '' : line.substring(colon + 1));
+      var j = i + 1;
+      while (j < lines.length && lines[j].trim() === '') j++;
+      if (j >= lines.length || lines[j].charAt(0) === '#') continue;
+      var uri = lines[j].trim();
+      var res = parseResolution(attrs.RESOLUTION);
+      var bw = parseInt(attrs.BANDWIDTH || '0', 10) || 0;
+      var avg = parseInt(attrs['AVERAGE-BANDWIDTH'] || '0', 10) || 0;
+      var h = res.height || 0;
+      out.push({
+        url: resolveUrl(uri, baseUrl),
+        width: res.width || 0,
+        height: h,
+        bandwidth: bw || avg,
+        averageBandwidth: avg,
+        label: h > 0 ? (h + 'p') : (bw > 0 ? (Math.round(bw / 1000) + 'k') : '자동')
+      });
+      i = j;
+    }
+    var seen = {};
+    var uniq = [];
+    for (var k = 0; k < out.length; k++) {
+      if (seen[out[k].url]) continue;
+      seen[out[k].url] = true;
+      uniq.push(out[k]);
+    }
+    uniq.sort(function (a, b) {
+      var ha = a.height || 0, hb = b.height || 0;
+      if (ha !== hb) return ha - hb;
+      return (a.bandwidth || 0) - (b.bandwidth || 0);
+    });
+    return uniq;
+  }
+
+  function detectHlsVariants(text, url) {
+    try {
+      if (typeof text !== 'string' || text.indexOf('#EXT-X-STREAM-INF') === -1) return false;
+      var variants = parseHlsVariants(text, url);
+      if (!variants || variants.length === 0) return false;
+      reportMedia(url, 'hls');
+      reportVariants(url, variants);
+      return true;
+    } catch (e) { return false; }
+  }
+
   function headerTooLarge(getHeader) {
     try {
       var len = parseInt(getHeader('content-length') || '0', 10);
@@ -352,22 +487,35 @@
         else if (input && typeof input.url === 'string') reqUrl = input.url;
         else if (input && typeof input.toString === 'function') reqUrl = String(input);
       } catch (e) {}
+      var absReq = '';
+      try { absReq = reqUrl ? absoluteUrl(reqUrl) : ''; } catch (e) {}
+      if (absReq && looksLikeMediaUrl(absReq)) {
+        try { reportMedia(absReq, mediaKind(absReq) || 'net'); } catch (e) {}
+      }
       var promise = origFetch.apply(this, arguments);
-      if (!state.enabled) return promise;
 
       return promise.then(function (res) {
         try {
-          if (!res || typeof res.clone !== 'function') return res;
-          if (res.status && (res.status < 200 || res.status >= 300)) return res;
+          if (!res) return res;
           var ct = '';
           try { ct = res.headers ? (res.headers.get('content-type') || '') : ''; } catch (e) {}
           var resUrl = '';
           try { resUrl = res.url || ''; } catch (e) {}
-          if (!looksLikeManifestUrl(reqUrl) && !looksLikeManifestUrl(resUrl) && !looksLikeManifestContentType(ct)) return res;
+          var effUrl = resUrl || absReq;
+          if (effUrl && looksLikeMediaUrl(effUrl)) {
+            try { reportMedia(effUrl, mediaKind(effUrl) || 'net'); } catch (e) {}
+          }
+          if (res.status && (res.status < 200 || res.status >= 300)) return res;
+          if (!looksLikeManifestUrl(reqUrl) && !looksLikeManifestUrl(resUrl)
+              && !looksLikeManifestUrl(effUrl) && !looksLikeManifestContentType(ct)) return res;
+          if (typeof res.clone !== 'function') return res;
           if (res.headers && headerTooLarge(function (n) { return res.headers.get(n); })) return res;
 
           return res.clone().text().then(function (text) {
             try {
+              // Detection runs whether 1M mode is ON or OFF.
+              try { detectHlsVariants(text, effUrl); } catch (e) {}
+              if (!state.enabled) return res;
               var out = filterManifest(text);
               if (typeof out !== 'string' || out === text) return res;
               var headers = new Headers(res.headers);
@@ -379,7 +527,7 @@
                 headers: headers
               });
               try {
-                Object.defineProperty(replaced, 'url', { value: resUrl || absoluteUrl(reqUrl) });
+                Object.defineProperty(replaced, 'url', { value: effUrl });
                 Object.defineProperty(replaced, 'redirected', { value: !!res.redirected });
               } catch (e2) {}
               return replaced;
@@ -403,7 +551,6 @@
       if (xhr.readyState !== 4) return;
       computed = true;
       try {
-        if (!state.enabled) return;
         var status = xhr.status || 0;
         if (status < 200 || status >= 300) return;
         var rt = xhr.responseType || '';
@@ -412,6 +559,7 @@
         try { ct = xhr.getResponseHeader('content-type') || ''; } catch (e) {}
         var resUrl = '';
         try { resUrl = xhr.responseURL || ''; } catch (e2) {}
+        var effUrl = resUrl || absoluteUrl(url);
         if (!looksLikeManifestUrl(url) && !looksLikeManifestUrl(resUrl) && !looksLikeManifestContentType(ct)) return;
         if (headerTooLarge(function (n) { return xhr.getResponseHeader(n); })) return;
         var text;
@@ -424,6 +572,9 @@
           text = descText.get.call(xhr);
         }
         if (typeof text !== 'string' || !text) return;
+        // Detection runs whether 1M mode is ON or OFF.
+        try { detectHlsVariants(text, effUrl); } catch (e) {}
+        if (!state.enabled) return;
         var out = filterManifest(text);
         if (typeof out === 'string' && out !== text) {
           filteredText = out;
@@ -480,7 +631,12 @@
 
     proto.open = function (method, url) {
       try {
-        this.__onembps_url = (url === undefined || url === null) ? '' : String(url);
+        var s = (url === undefined || url === null) ? '' : String(url);
+        this.__onembps_url = s;
+        if (s) {
+          var abs = absoluteUrl(s);
+          if (looksLikeMediaUrl(abs)) reportMedia(abs, mediaKind(abs) || 'net');
+        }
       } catch (e) {}
       return origOpen.apply(this, arguments);
     };
@@ -489,7 +645,7 @@
       try {
         var xhr = this;
         var url = xhr.__onembps_url || '';
-        if (state.enabled && url) {
+        if (url && (state.enabled || looksLikeManifestUrl(url) || looksLikeMediaUrl(url))) {
           hookXhrInstance(xhr, url, descText, descResponse);
         }
       } catch (e) {}
@@ -639,6 +795,66 @@
     assistTimer = setTimeout(tick, delays[0]);
   }
 
+  // ---------- <video> playback watcher (auto player connect) ----------
+  var playReports = [];
+
+  function reportPlayback(src, preview) {
+    try {
+      var key = String(src || '') + (preview ? '#p' : '');
+      var now = (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0;
+      for (var i = 0; i < playReports.length; i++) {
+        if (playReports[i].key === key && (now - playReports[i].t) < 1500) return;
+      }
+      playReports.push({ key: key, t: now });
+      if (playReports.length > 12) playReports.shift();
+      reportVideoPlay(src, preview);
+    } catch (e) {}
+  }
+
+  function examinePlayingVideo(v, src, attempt) {
+    try {
+      if (!v) { reportPlayback(src, false); return; }
+      var preview = false;
+      var dur = 0, w = 0, h = 0, cw = 0, ch = 0;
+      try { dur = Number(v.duration); } catch (e) {}
+      try { w = v.videoWidth || 0; h = v.videoHeight || 0; } catch (e2) {}
+      try { cw = v.clientWidth || 0; ch = v.clientHeight || 0; } catch (e3) {}
+      // Background / decorative previews: muted+looping, tiny, or very short clips.
+      if (v.loop && v.muted) preview = true;
+      if (isFinite(dur) && dur > 0 && dur < 15) preview = true;
+      if (h > 0 && h < 144 && w > 0 && w < 256) preview = true;
+      if (cw > 0 && ch > 0 && (cw < 140 || ch < 80)) preview = true;
+      var notReady = (!isFinite(dur) || dur <= 0) && !w && !h;
+      if (!preview && notReady && attempt < 4) {
+        setTimeout(function () { examinePlayingVideo(v, src, attempt + 1); }, 400);
+        return;
+      }
+      reportPlayback(src, preview);
+    } catch (e) {
+      reportPlayback(src, false);
+    }
+  }
+
+  function onDocumentVideoPlay(ev) {
+    try {
+      var t = ev && ev.target;
+      if (!t) return;
+      var tag = String(t.tagName || '').toLowerCase();
+      if (tag !== 'video') return;
+      var src = '';
+      try { src = t.currentSrc || t.src || ''; } catch (e) {}
+      setTimeout(function () { examinePlayingVideo(t, src, 0); }, 300);
+    } catch (e) {}
+  }
+
+  function patchVideoWatcher() {
+    if (!isBrowser || !document.addEventListener) return;
+    if (root.__ONEMBPS_VIDEO_WATCH__) return;
+    root.__ONEMBPS_VIDEO_WATCH__ = true;
+    try { document.addEventListener('play', onDocumentVideoPlay, true); } catch (e) {}
+    try { document.addEventListener('playing', onDocumentVideoPlay, true); } catch (e) {}
+  }
+
   // ---------- install & exports ----------
   var api = {
     state: state,
@@ -647,18 +863,22 @@
     filterHlsMaster: filterHlsMaster,
     filterDash: filterDash,
     looksLikeManifestUrl: looksLikeManifestUrl,
-    looksLikeManifestContentType: looksLikeManifestContentType
+    looksLikeManifestContentType: looksLikeManifestContentType,
+    looksLikeMediaUrl: looksLikeMediaUrl,
+    mediaKind: mediaKind,
+    parseHlsVariants: parseHlsVariants
   };
 
   if (isBrowser) {
     if (!window.__ONEMBPS_INSTALLED__) {
       window.__ONEMBPS_INSTALLED__ = true;
       if (typeof window.__ONEMBPS_COUNT__ !== 'number') window.__ONEMBPS_COUNT__ = 0;
-      window.__ONEMBPS_VERSION__ = '1.0.0';
+      window.__ONEMBPS_VERSION__ = '1.1.0';
       window.__ONEMBPS_SET__ = setSettings;
       setSettings(state.enabled, state.height, state.maxBps);
       try { patchFetch(); } catch (e) {}
       try { patchXhr(); } catch (e) {}
+      try { patchVideoWatcher(); } catch (e) {}
       assistPlayersSoon();
     } else if (typeof window.__ONEMBPS_SET__ !== 'function') {
       window.__ONEMBPS_SET__ = setSettings;

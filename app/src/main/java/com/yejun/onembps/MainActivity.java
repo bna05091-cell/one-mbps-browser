@@ -1,7 +1,9 @@
 package com.yejun.onembps;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
@@ -22,10 +24,12 @@ import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -40,7 +44,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * 1Mbps 브라우저 — a slim Android WebView browser with a one-tap
@@ -54,8 +64,10 @@ public class MainActivity extends Activity {
     private static final String PREFS = "onembps_prefs";
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_PRESET = "preset";
+    private static final String KEY_AUTO = "auto_connect";
     private static final String HOME_URL = "file:///android_asset/home.html";
     private static final int REQ_FILE_CHOOSER = 1001;
+    private static final int MAX_RECENT_MEDIA = 8;
 
     private static final String[] PRESET_NAMES = {"144p", "240p", "360p", "480p"};
     private static final String[] PRESET_NOTES = {"~300k", "~500k", "~850k", "~1.2M"};
@@ -65,15 +77,37 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private boolean enabled = true;
     private int presetIndex = 2;
+    private boolean autoConnect = true;
+    private boolean isActivityResumed = false;
 
     private WebView webView;
     private EditText urlBar;
     private TextView btnToggle;
     private TextView btnQuality;
     private TextView txtBadge;
+    private TextView btnAuto;
+    private TextView btnPlayer;
     private ProgressBar progressBar;
     private View mainContent;
     private FrameLayout fullscreenContainer;
+
+    // Detected media streams for the current page (most recent first).
+    static class MediaCandidate {
+        String url;
+        String kind;
+        String variantsJson;
+        String pageUrl;
+        boolean preview;
+        boolean played;
+        long lastSeen;
+        int seenCount;
+    }
+
+    private final List<MediaCandidate> recentMedia = new ArrayList<>();
+    private final HashSet<String> autoOpenedUrls = new HashSet<>();
+    private final HashMap<String, String> variantsByMaster = new HashMap<>();
+    private Runnable pendingAutoOpen = null;
+    private String pendingAutoOpenUrl = null;
 
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
@@ -104,6 +138,7 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         enabled = prefs.getBoolean(KEY_ENABLED, true);
         presetIndex = prefs.getInt(KEY_PRESET, 2);
+        autoConnect = prefs.getBoolean(KEY_AUTO, true);
         if (presetIndex < 0 || presetIndex >= PRESET_NAMES.length) presetIndex = 2;
 
         mainContent = findViewById(R.id.mainContent);
@@ -113,6 +148,8 @@ public class MainActivity extends Activity {
         btnToggle = findViewById(R.id.btnToggle);
         btnQuality = findViewById(R.id.btnQuality);
         txtBadge = findViewById(R.id.txtBadge);
+        btnAuto = findViewById(R.id.btnAuto);
+        btnPlayer = findViewById(R.id.btnPlayer);
         progressBar = findViewById(R.id.progressBar);
 
         filterScript = loadAsset("filter.js");
@@ -149,6 +186,9 @@ public class MainActivity extends Activity {
         webView.setBackgroundColor(0xFF0B1220);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         webView.setVerticalScrollBarEnabled(true);
+        try {
+            webView.addJavascriptInterface(new MediaBridge(), "AndroidBridge");
+        } catch (Exception ignored) {}
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -158,7 +198,16 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
-                if (url != null) currentUrl = url;
+                if (url != null) {
+                    if (!url.equals(currentUrl)) {
+                        // main-frame navigation to another page: fresh media state
+                        if (url.startsWith("http://") || url.startsWith("https://")
+                                || url.startsWith("file:")) {
+                            resetMediaState();
+                        }
+                    }
+                    currentUrl = url;
+                }
                 if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
                     pageIsError = false;
                 }
@@ -166,6 +215,27 @@ public class MainActivity extends Activity {
                 progressBar.setVisibility(View.VISIBLE);
                 progressBar.setProgress(0);
                 injectFilter(view);
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                try {
+                    if (request != null && request.getUrl() != null) {
+                        final String u = request.getUrl().toString();
+                        if (u.startsWith("http://") || u.startsWith("https://")) {
+                            final String kind = MediaUtils.mediaKind(u);
+                            if (!kind.isEmpty()) {
+                                handler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        addOrUpdateCandidate(u, kind, null, false, false);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+                return null;
             }
 
             @Override
@@ -330,6 +400,20 @@ public class MainActivity extends Activity {
                 cycleQuality();
             }
         });
+
+        btnAuto.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleAutoConnect();
+            }
+        });
+
+        btnPlayer.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onPlayerButtonClick();
+            }
+        });
     }
 
     // ---------- 1M mode controls ----------
@@ -349,10 +433,41 @@ public class MainActivity extends Activity {
         btnQuality.setAlpha(enabled ? 1f : 0.55f);
         btnQuality.setContentDescription("화질 프리셋 " + name + " (" + PRESET_NOTES[presetIndex] + "), 탭하여 변경");
         txtBadge.setTextColor(enabled ? getColor(R.color.accent_mint) : getColor(R.color.text_muted));
+
+        if (autoConnect) {
+            btnAuto.setText("자동 ON");
+            btnAuto.setBackgroundResource(R.drawable.bg_toggle_auto_on);
+            btnAuto.setTextColor(0xFFFFFFFF);
+        } else {
+            btnAuto.setText("자동 OFF");
+            btnAuto.setBackgroundResource(R.drawable.bg_toggle_off);
+            btnAuto.setTextColor(0xFFE2E8F0);
+        }
+        updatePlayerButton();
     }
 
     private void persist() {
-        prefs.edit().putBoolean(KEY_ENABLED, enabled).putInt(KEY_PRESET, presetIndex).apply();
+        prefs.edit()
+                .putBoolean(KEY_ENABLED, enabled)
+                .putInt(KEY_PRESET, presetIndex)
+                .putBoolean(KEY_AUTO, autoConnect)
+                .apply();
+    }
+
+    private void toggleAutoConnect() {
+        autoConnect = !autoConnect;
+        persist();
+        updateUi();
+        if (!autoConnect && pendingAutoOpen != null) {
+            handler.removeCallbacks(pendingAutoOpen);
+            pendingAutoOpen = null;
+            pendingAutoOpenUrl = null;
+        }
+        if (autoConnect) {
+            toast("영상 자동 연결 ON — 영상을 틀면 전용 플레이어로 열려요");
+        } else {
+            toast("영상 자동 연결 OFF — ▶ 플레이어 버튼으로만 열려요");
+        }
     }
 
     private void toggleMode() {
@@ -441,6 +556,367 @@ public class MainActivity extends Activity {
                         txtBadge.setTextColor(getColor(n > 0 ? R.color.accent_mint : R.color.text_muted));
                     }
                 });
+    }
+
+    // ---------- video detection / auto player connect ----------
+
+    /** JS bridge exposed to pages as window.AndroidBridge (filter.js calls these). */
+    public class MediaBridge {
+        @JavascriptInterface
+        public void onMediaDetected(final String url, final String kind) {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (url == null) return;
+                    String k = kind == null ? "" : kind.toLowerCase(Locale.ROOT);
+                    if (!"hls".equals(k) && !"dash".equals(k) && !"mp4".equals(k)
+                            && !"webm".equals(k) && !"mov".equals(k)) {
+                        k = MediaUtils.mediaKind(url);
+                    }
+                    if (k.isEmpty()) k = MediaUtils.mediaKind(url);
+                    if (k.isEmpty()) return;
+                    addOrUpdateCandidate(url, k, null, false, false);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void onHlsVariants(final String masterUrl, final String variantsJson) {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    handleHlsVariants(masterUrl, variantsJson);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void onVideoPlay(final String src, final boolean preview) {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    handleVideoPlay(src, preview);
+                }
+            });
+        }
+    }
+
+    private void resetMediaState() {
+        if (pendingAutoOpen != null) {
+            handler.removeCallbacks(pendingAutoOpen);
+            pendingAutoOpen = null;
+            pendingAutoOpenUrl = null;
+        }
+        recentMedia.clear();
+        autoOpenedUrls.clear();
+        variantsByMaster.clear();
+        updatePlayerButton();
+    }
+
+    private MediaCandidate findCandidate(String url) {
+        if (url == null) return null;
+        for (MediaCandidate c : recentMedia) {
+            if (url.equals(c.url)) return c;
+        }
+        return null;
+    }
+
+    private MediaCandidate findLatestManifestCandidate() {
+        for (MediaCandidate c : recentMedia) {
+            if ("hls".equals(c.kind) || "dash".equals(c.kind)) return c;
+        }
+        return null;
+    }
+
+    /** True when the URL is one of the HLS variant URLs of a master we already know. */
+    private boolean hasOtherHlsCandidate(String url) {
+        String host = hostOf(url);
+        if (host.isEmpty()) return false;
+        for (MediaCandidate c : recentMedia) {
+            if (url.equals(c.url)) continue;
+            if ("hls".equals(c.kind) && host.equals(hostOf(c.url))) return true;
+        }
+        return false;
+    }
+
+    private boolean hasManifestCandidate() {
+        for (MediaCandidate c : recentMedia) {
+            if ("hls".equals(c.kind) || "dash".equals(c.kind)) return true;
+        }
+        return false;
+    }
+
+    private static String hostOf(String url) {
+        try {
+            String h = Uri.parse(url).getHost();
+            return h == null ? "" : h.toLowerCase(Locale.ROOT);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private boolean isKnownVariant(String url) {
+        if (url == null || variantsByMaster.isEmpty()) return false;
+        if (variantsByMaster.containsKey(url)) return false;
+        for (String json : variantsByMaster.values()) {
+            List<MediaUtils.Variant> vs = MediaUtils.variantsFromJson(json);
+            for (MediaUtils.Variant v : vs) {
+                if (url.equals(v.url)) return true;
+            }
+        }
+        return false;
+    }
+
+    private void addOrUpdateCandidate(String url, String kind, String variantsJson,
+                                      boolean fromPlay, boolean preview) {
+        if (url == null) return;
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return;
+        if (isKnownVariant(url)) return; // variant playlists belong to their master
+
+        MediaCandidate existing = findCandidate(url);
+        if (existing == null) {
+            // A plain HLS URL (no variant list, not from a play event) on the same
+            // host as an existing HLS candidate is most likely a variant/media
+            // playlist — never let it replace the master as the candidate.
+            boolean plainHls = "hls".equals(kind) && (variantsJson == null || variantsJson.isEmpty()) && !fromPlay;
+            if (plainHls && hasOtherHlsCandidate(url)) return;
+            // .mp4/.webm loaded next to a manifest are usually DASH/fMP4 segments.
+            boolean mediaFile = "mp4".equals(kind) || "webm".equals(kind) || "mov".equals(kind);
+            if (mediaFile && !fromPlay && hasManifestCandidate()) return;
+
+            existing = new MediaCandidate();
+            existing.url = url;
+            existing.pageUrl = currentUrl;
+            recentMedia.add(0, existing);
+            while (recentMedia.size() > MAX_RECENT_MEDIA) {
+                MediaCandidate removed = recentMedia.remove(recentMedia.size() - 1);
+                if (removed != null && removed.url != null) {
+                    variantsByMaster.remove(removed.url);
+                }
+            }
+        } else {
+            recentMedia.remove(existing);
+            recentMedia.add(0, existing);
+        }
+
+        existing.kind = kind;
+        if (variantsJson != null && !variantsJson.isEmpty()) {
+            existing.variantsJson = variantsJson;
+            variantsByMaster.put(url, variantsJson);
+            existing.preview = false; // a manifest is never a decorative preview
+        }
+        existing.lastSeen = System.currentTimeMillis();
+        existing.seenCount++;
+        if (preview) existing.preview = true;
+        if (fromPlay) existing.played = true;
+        if (fromPlay && !preview) existing.preview = false;
+
+        updatePlayerButton();
+
+        if (!existing.preview) {
+            boolean manifest = "hls".equals(kind) || "dash".equals(kind);
+            if (fromPlay) {
+                maybeAutoOpen(existing, 450);
+            } else if (manifest) {
+                maybeAutoOpen(existing, 800);
+            }
+        }
+    }
+
+    private void handleHlsVariants(String masterUrl, String variantsJson) {
+        if (masterUrl == null || variantsJson == null || variantsJson.isEmpty()) return;
+        if (!masterUrl.startsWith("http://") && !masterUrl.startsWith("https://")) return;
+        variantsByMaster.put(masterUrl, variantsJson);
+        MediaCandidate c = findCandidate(masterUrl);
+        if (c == null) {
+            addOrUpdateCandidate(masterUrl, "hls", variantsJson, false, false);
+            return;
+        }
+        c.variantsJson = variantsJson;
+        c.kind = "hls";
+        c.preview = false;
+        c.lastSeen = System.currentTimeMillis();
+        updatePlayerButton();
+        maybeAutoOpen(c, 800);
+    }
+
+    private void handleVideoPlay(String src, boolean preview) {
+        String direct = src == null ? "" : src.trim();
+        boolean directMedia = direct.startsWith("http://") || direct.startsWith("https://");
+        String kind = directMedia ? MediaUtils.mediaKind(direct) : "";
+        if (directMedia && !kind.isEmpty() && !isKnownVariant(direct)) {
+            addOrUpdateCandidate(direct, kind, null, true, preview);
+            return;
+        }
+        // MSE (blob:) or extension-less source: the manifest we already saw is the stream.
+        MediaCandidate c = findLatestManifestCandidate();
+        if (c == null && !recentMedia.isEmpty()) c = recentMedia.get(0);
+        if (c == null) return;
+        if (preview) return;
+        c.played = true;
+        c.preview = false;
+        c.lastSeen = System.currentTimeMillis();
+        updatePlayerButton();
+        maybeAutoOpen(c, 450);
+    }
+
+    /** Opens the dedicated player once per media URL (debounced); never loops on back. */
+    private void maybeAutoOpen(final MediaCandidate c, long delayMs) {
+        if (!autoConnect || c == null || c.url == null) return;
+        if (c.preview) return;
+        if (pageIsError) return;
+        if (currentUrl == null || currentUrl.startsWith("file:") || currentUrl.startsWith("about:")) return;
+        if (autoOpenedUrls.contains(c.url)) return;
+        if (!isActivityResumed) return;
+        final String targetUrl = c.url;
+        if (pendingAutoOpen != null) handler.removeCallbacks(pendingAutoOpen);
+        pendingAutoOpenUrl = targetUrl;
+        pendingAutoOpen = new Runnable() {
+            @Override
+            public void run() {
+                pendingAutoOpen = null;
+                pendingAutoOpenUrl = null;
+                if (!autoConnect || !isActivityResumed || pageIsError) return;
+                MediaCandidate cur = findCandidate(targetUrl);
+                if (cur == null || cur.preview) return;
+                if (autoOpenedUrls.contains(targetUrl)) return;
+                autoOpenedUrls.add(targetUrl);
+                openPlayer(cur);
+            }
+        };
+        handler.postDelayed(pendingAutoOpen, Math.max(200, delayMs));
+    }
+
+    private void openPlayer(MediaCandidate c) {
+        if (c == null || c.url == null || c.url.isEmpty()) return;
+        if (pendingAutoOpen != null) {
+            handler.removeCallbacks(pendingAutoOpen);
+            pendingAutoOpen = null;
+            pendingAutoOpenUrl = null;
+        }
+        autoOpenedUrls.add(c.url);
+        pauseWebMedia();
+        try {
+            Intent i = new Intent(MainActivity.this, VideoPlayerActivity.class);
+            i.putExtra(VideoPlayerActivity.EXTRA_VIDEO_URL, c.url);
+            i.putExtra(VideoPlayerActivity.EXTRA_PAGE_URL, currentUrl != null ? currentUrl : "");
+            i.putExtra(VideoPlayerActivity.EXTRA_USER_AGENT, getWebUserAgent());
+            i.putExtra(VideoPlayerActivity.EXTRA_COOKIES, collectCookies(c.url));
+            i.putExtra(VideoPlayerActivity.EXTRA_ENABLED, enabled);
+            i.putExtra(VideoPlayerActivity.EXTRA_MAX_HEIGHT, PRESET_HEIGHT[presetIndex]);
+            i.putExtra(VideoPlayerActivity.EXTRA_MAX_BANDWIDTH, PRESET_BPS[presetIndex]);
+            String vj = c.variantsJson != null ? c.variantsJson : variantsByMaster.get(c.url);
+            if (vj != null && !vj.isEmpty()) {
+                i.putExtra(VideoPlayerActivity.EXTRA_VARIANTS_JSON, vj);
+            }
+            startActivity(i);
+        } catch (Exception e) {
+            toast("전용 플레이어를 열 수 없어요: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private void onPlayerButtonClick() {
+        if (recentMedia.isEmpty()) {
+            toast("아직 감지된 영상이 없어요. 페이지에서 영상을 재생해 보세요.");
+            return;
+        }
+        if (recentMedia.size() == 1) {
+            openPlayer(recentMedia.get(0));
+            return;
+        }
+        int n = Math.min(recentMedia.size(), 6);
+        final MediaCandidate[] arr = new MediaCandidate[n];
+        String[] labels = new String[n];
+        for (int i = 0; i < n; i++) {
+            MediaCandidate c = recentMedia.get(i);
+            arr[i] = c;
+            String vj = c.variantsJson != null ? c.variantsJson : variantsByMaster.get(c.url);
+            String summary = MediaUtils.summaryLabel(c.kind, vj);
+            String tail = c.url.length() > 64 ? c.url.substring(c.url.length() - 64) : c.url;
+            labels[i] = summary + (c.preview ? " (미리보기)" : "") + "\n" + tail;
+        }
+        try {
+            new AlertDialog.Builder(this)
+                    .setTitle("어떤 영상을 열까요?")
+                    .setItems(labels, new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            openPlayer(arr[which]);
+                        }
+                    })
+                    .setNegativeButton("취소", null)
+                    .show();
+        } catch (Exception e) {
+            openPlayer(recentMedia.get(0));
+        }
+    }
+
+    private void updatePlayerButton() {
+        if (btnPlayer == null) return;
+        if (recentMedia.isEmpty()) {
+            btnPlayer.setText("▶ 플레이어");
+            btnPlayer.setBackgroundResource(R.drawable.bg_chip);
+            btnPlayer.setTextColor(getColor(R.color.text_muted));
+            btnPlayer.setAlpha(0.65f);
+        } else {
+            MediaCandidate c = recentMedia.get(0);
+            String vj = c.variantsJson != null ? c.variantsJson : variantsByMaster.get(c.url);
+            String label = MediaUtils.summaryLabel(c.kind, vj);
+            btnPlayer.setText("▶ 플레이어 · " + label);
+            btnPlayer.setBackgroundResource(R.drawable.bg_player_on);
+            btnPlayer.setTextColor(0xFFFFFFFF);
+            btnPlayer.setAlpha(1f);
+        }
+    }
+
+    private void pauseWebMedia() {
+        if (webView == null) return;
+        try {
+            webView.evaluateJavascript(
+                    "(function(){try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{vs[i].pause();}catch(e){}}}catch(e){}})();",
+                    null);
+        } catch (Exception ignored) {}
+    }
+
+    private String getWebUserAgent() {
+        try {
+            if (webView != null && webView.getSettings() != null) {
+                return webView.getSettings().getUserAgentString();
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private String collectCookies(String mediaUrl) {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            String c1 = cm.getCookie(mediaUrl);
+            String c2 = currentUrl != null ? cm.getCookie(currentUrl) : null;
+            LinkedHashMap<String, String> map = new LinkedHashMap<>();
+            addCookiePairs(map, c1);
+            addCookiePairs(map, c2);
+            if (map.isEmpty()) return "";
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, String> e : map.entrySet()) {
+                if (sb.length() > 0) sb.append("; ");
+                sb.append(e.getKey()).append('=').append(e.getValue());
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static void addCookiePairs(Map<String, String> out, String cookieHeader) {
+        if (cookieHeader == null || cookieHeader.isEmpty()) return;
+        String[] parts = cookieHeader.split(";");
+        for (String p : parts) {
+            int eq = p.indexOf('=');
+            if (eq <= 0) continue;
+            String k = p.substring(0, eq).trim();
+            String v = p.substring(eq + 1).trim();
+            if (!k.isEmpty() && !out.containsKey(k)) out.put(k, v);
+        }
     }
 
     // ---------- navigation ----------
@@ -696,6 +1172,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        isActivityResumed = true;
         if (webView != null) webView.onResume();
         badgePolling = true;
         handler.removeCallbacks(badgePoller);
@@ -704,6 +1181,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        isActivityResumed = false;
         badgePolling = false;
         handler.removeCallbacks(badgePoller);
         if (webView != null) webView.onPause();

@@ -42,22 +42,22 @@ jobs:
 
       - name: Rename APK for release
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk 1Mbps-Browser-v1.0.0.apk
-          ls -lh 1Mbps-Browser-v1.0.0.apk
+          cp app/build/outputs/apk/debug/app-debug.apk 1Mbps-Browser-v1.1.0.apk
+          ls -lh 1Mbps-Browser-v1.1.0.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: 1Mbps-Browser-v1.0.0
-          path: 1Mbps-Browser-v1.0.0.apk
+          name: 1Mbps-Browser-v1.1.0
+          path: 1Mbps-Browser-v1.1.0.apk
 
-      - name: Publish to GitHub Release v1.0.0
+      - name: Publish to GitHub Release v1.1.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v1.0.0 >/dev/null 2>&1; then
-            gh release upload v1.0.0 1Mbps-Browser-v1.0.0.apk --clobber
-            gh release edit v1.0.0 --title "1Mbps 브라우저 v1.0.0 (APK)" --notes-file RELEASE_NOTES.md
+          if gh release view v1.1.0 >/dev/null 2>&1; then
+            gh release upload v1.1.0 1Mbps-Browser-v1.1.0.apk --clobber
+            gh release edit v1.1.0 --title "1Mbps 브라우저 v1.1.0 (APK)" --notes-file RELEASE_NOTES.md
           else
-            gh release create v1.0.0 1Mbps-Browser-v1.0.0.apk --title "1Mbps 브라우저 v1.0.0 (APK)" --notes-file RELEASE_NOTES.md
+            gh release create v1.1.0 1Mbps-Browser-v1.1.0.apk --title "1Mbps 브라우저 v1.1.0 (APK)" --notes-file RELEASE_NOTES.md
           fi
