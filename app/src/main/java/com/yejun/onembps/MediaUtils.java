@@ -7,8 +7,10 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TreeSet;
 
 /**
@@ -188,7 +190,7 @@ public final class MediaUtils {
     public static List<Variant> parseMasterPlaylist(String text, String baseUrl) {
         List<Variant> list = new ArrayList<>();
         if (text == null || text.indexOf("#EXT-X-STREAM-INF") < 0) return list;
-        String[] lines = text.split("\\r?\\n");
+        String[] lines = text.split("\\r?\n");
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
             if (!line.startsWith("#EXT-X-STREAM-INF")) continue;
@@ -336,5 +338,112 @@ public final class MediaUtils {
         String k = kindLabel(kind);
         if (maxH > 0) return k + " " + maxH + "p";
         return k;
+    }
+
+    /**
+     * "scheme://host[:port]" of a page URL, sent as the Origin header so
+     * player requests look like the page's own requests to the stream host.
+     */
+    public static String originOfUrl(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try {
+            URI u = URI.create(url.trim());
+            String scheme = u.getScheme();
+            String host = u.getHost();
+            if (scheme == null || host == null || scheme.isEmpty() || host.isEmpty()) return "";
+            int port = u.getPort();
+            if (port > 0) return scheme.toLowerCase(Locale.ROOT) + "://" + host + ":" + port;
+            return scheme.toLowerCase(Locale.ROOT) + "://" + host;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Merges several Cookie header strings, keeping the first value of each name. */
+    public static String mergeCookieHeaders(String... cookieHeaders) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        if (cookieHeaders != null) {
+            for (String header : cookieHeaders) {
+                if (header == null || header.isEmpty()) continue;
+                String[] parts = header.split(";");
+                for (String p : parts) {
+                    int eq = p.indexOf('=');
+                    if (eq <= 0) continue;
+                    String k = p.substring(0, eq).trim();
+                    String v = p.substring(eq + 1).trim();
+                    if (!k.isEmpty() && !map.containsKey(k)) map.put(k, v);
+                }
+            }
+        }
+        if (map.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    /** Human hint for an HTTP status code received by the player. */
+    public static String httpErrorHint(int code) {
+        if (code == 400) return "잘못된 요청";
+        if (code == 401) return "인증 필요 — 로그인·토큰 만료 가능";
+        if (code == 403) return "거부됨 — Origin/Referer 또는 토큰 만료 가능";
+        if (code == 404) return "찾을 수 없음 — 주소 만료·삭제 가능";
+        if (code == 410) return "만료된 링크";
+        if (code == 429) return "요청이 너무 많아요 — 잠시 후 다시 시도";
+        if (code >= 500 && code <= 599) return "사이트 서버 오류 — 잠시 후 다시 시도";
+        if (code >= 400 && code <= 499) return "요청이 거부됨";
+        return "요청 실패";
+    }
+
+    /** host + shortened path of a URL, without query tokens (for the error screen). */
+    public static String shortHostPath(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try {
+            URI u = URI.create(url.trim());
+            String host = u.getHost();
+            if (host == null || host.isEmpty()) return "";
+            String path = u.getPath() == null ? "" : u.getPath();
+            if (path.length() > 48) path = "…" + path.substring(path.length() - 47);
+            return host + path;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * Error screen detail text.
+     *
+     * @param codeName       PlaybackException.getErrorCodeName()
+     * @param httpCode       HttpDataSource.InvalidResponseCodeException.responseCode (0 if none)
+     * @param responseMessage HTTP response message (may be empty)
+     * @param failedUrl      URL from the failing DataSpec (may be empty)
+     * @param pageHttpStatus HTTP status the WebView page received for the same stream (0 if unknown)
+     * @param causeMessage   cause exception message when there was no HTTP response
+     */
+    public static String describePlaybackError(String codeName, int httpCode, String responseMessage,
+                                               String failedUrl, int pageHttpStatus, String causeMessage) {
+        StringBuilder sb = new StringBuilder();
+        if (httpCode > 0) {
+            sb.append("HTTP ").append(httpCode).append(' ').append(httpErrorHint(httpCode));
+            if (responseMessage != null && !responseMessage.trim().isEmpty()) {
+                sb.append(" (").append(responseMessage.trim()).append(')');
+            }
+            sb.append('\n');
+        } else {
+            sb.append(codeName == null || codeName.isEmpty() ? "PLAYBACK_ERROR" : codeName);
+            if (causeMessage != null && !causeMessage.trim().isEmpty()) {
+                sb.append('\n').append(causeMessage.trim());
+            }
+            sb.append('\n');
+        }
+        String hostPath = shortHostPath(failedUrl);
+        if (!hostPath.isEmpty()) sb.append("실패한 주소: ").append(hostPath).append('\n');
+        if (httpCode >= 400 && pageHttpStatus >= 200 && pageHttpStatus < 300) {
+            sb.append("페이지에선 HTTP ").append(pageHttpStatus)
+                    .append(" OK로 받았어요 → 플레이어 요청의 Origin/헤더·쿠키가 다르거나 토큰이 만료됐을 수 있어요.\n");
+        }
+        return sb.toString().trim();
     }
 }

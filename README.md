@@ -6,17 +6,17 @@ YouTube 같은 웹사이트의 HLS(`.m3u8`) / DASH(`.mpd`) 영상 스트림을 �
 ## ⬇️ 다운로드 (APK)
 
 - 최신 Release: <https://github.com/bna05091-cell/one-mbps-browser/releases/latest>
-- 직접 다운로드: <https://github.com/bna05091-cell/one-mbps-browser/releases/download/v1.1.0/1Mbps-Browser-v1.1.0.apk>
+- 직접 다운로드: <https://github.com/bna05091-cell/one-mbps-browser/releases/download/v1.1.1/1Mbps-Browser-v1.1.1.apk>
 
-## ✨ 주요 기능 (v1.1.0)
+## ✨ 주요 기능 (v1.1.1)
 
 | 기능 | 설명 |
 | --- | --- |
 | **영상 자동 감지** | `<video>` 재생(`play`/`playing`) + `fetch`/`XMLHttpRequest` + `WebViewClient.shouldInterceptRequest`로 `.m3u8` · `.mpd` · `.mp4` · `.webm` · `.mov` 스트림 URL과 HLS 마스터의 variant 목록을 실시간 감지합니다(중복 제거 · 디바운스 · 광고/미리보기 제외). |
 | **자동 연결 토글 `자동 ON/OFF`** | 켜면 영상을 틀 때 / 미디어 URL이 잡힐 때 **전용 플레이어(`VideoPlayerActivity`)** 로 자동 연결합니다. 기본 ON, SharedPreferences 저장. 같은 URL은 한 번만 자동으로 열어(뒤로가기 후 재오픈 방지) 무한 루프가 없습니다. |
 | **`▶ 플레이어` 버튼** | 감지된 영상이 있으면 하이라이트(`▶ 플레이어 · HLS 1080p`)되고, 탭하면 마지막(또는 목록에서 고른) 영상으로 전용 플레이어를 엽니다. |
-| **전용 플레이어 (Media3 ExoPlayer)** | User-Agent · Referer · Cookie 헤더를 그대로 전달. HLS 마스터의 실제 variant 목록으로 **`자동` + `144p/240p/360p/480p/…` 화질 칩**을 만들고, `DefaultTrackSelector`의 `maxVideoSize` · `maxVideoBitrate` · `forceHighestSupportedBitrate` 제한을 즉시 바꿔 **재생 중 화질을 바로 전환**합니다. 지금 재생 중인 해상도/비트리레이트 표시, 전체화면 몰입, 화면 회전(자동/가로 고정/세로 고정), 재생·일시정지, 탐색 바. |
-| **`↗ 외부로 열기`** | `ACTION_VIEW` + MIME + `Intent.createChooser`로 VLC / MX Player / 시스템 플레이어에 전달. 현재 선택한 화질(예: `360p`)의 **variant `.m3u8` 직통 주소를 우선 전달**해 외부에서도 저화질로 시작합니다. `title` · `headers`(UA/Referer) extras 포함, 외부 앱이 없으면 토스트 안내. 쿠키는 넘기지 않습니다. |
+| **전용 플레이어 (Media3 ExoPlayer)** | User-Agent · Referer · **Origin** · Accept · Accept-Language · Cookie(pageUrl+videoUrl 병합·중복 제거) 헤더를 브라우저처럼 전달하고 교차 프로토콜 리다이렉트를 허용합니다. HLS 마스터의 실제 variant 목록으로 **`자동` + `144p/240p/360p/480p/…` 화질 칩**을 만들고, `DefaultTrackSelector`의 `maxVideoSize` · `maxVideoBitrate` · `forceHighestSupportedBitrate` 제한을 즉시 바꿔 **재생 중 화질을 바로 전환**합니다. 지금 재생 중인 해상도/비트레이트 표시, 전체화면 몰입, 화면 회전(자동/가로 고정/세로 고정), 재생·일시정지, 탐색 바. 실패 시 `HTTP 403 거부됨 — Origin/Referer 또는 토큰 만료 가능`처럼 원인·실패 호스트를 보여주는 **오류 패널**(`다시 시도` / `브라우저로 보기` / `↗ 외부로 열기`)을 띄우고 가운데 ▶ 버튼을 숨깁니다. |
+| **`↗ 외부로 열기`** | 먼저 `application/x-mpegURL`·`application/dash+xml`·`video/mp4` MIME으로 `ACTION_VIEW`를 시도하고, 앱이 없으면 `video/*` MIME으로 `Intent.createChooser`를 재시도합니다(삼성 비디오·갤러리 등 `video/*`만 지원하는 앱 포함). 현재 선택한 화질(예: `360p`)의 **variant `.m3u8` 직통 주소를 우선 전달**해 외부에서도 저화질로 시작합니다. `title` · `headers`(UA/Referer) extras 포함, 그래도 앱이 없을 때만 토스트 안내. 쿠키는 넘기지 않습니다. |
 | **원터치 1M ON / OFF** | 상단 에메랄드 버튼으로 저화질 모드를 즉시 토글. 상태는 저장되며, 켜거나 끌 때 자동 새로고침으로 바로 적용됩니다. |
 | **화질 프리셋 칩** | 탭할 때마다 `144p (~300k)` → `240p (~500k)` → `360p (~850k)` → `480p (~1.2M)` 순환 (기본 `360p`, SharedPreferences 저장). 전용 플레이어의 시작 화질 상한으로도 적용됩니다. |
 | **필터 횟수 배지** | 툴바의 `필터 N회` — 현재 페이지에서 저화질 필터가 적용된 스트림 수. |
@@ -52,6 +52,7 @@ YouTube 같은 웹사이트의 HLS(`.m3u8`) / DASH(`.mpd`) 영상 스트림을 �
 - **DASH 필터**: DRM(`ContentProtection`)이 있으면 원본 통과. 비디오 `AdaptationSet`의 `Representation`만 필터링(최소 1개 유지), 오디오·자막은 보존합니다.
 - **영상 감지 브리지 (앱 → 페이지 `window.AndroidBridge`)**:
   - `onMediaDetected(url, kind)` — `fetch`/XHR 요청·응답과 `<video>` 재생에서 미디어 URL 감지
+  - `onMediaResponse(url, kind, status)` — 위 감지에 페이지가 실제 받은 HTTP 상태(예: `200 OK`)를 함께 전달(플레이어 오류 진단용)
   - `onHlsVariants(masterUrl, variantsJson)` — 마스터의 **모든** variant(절대 URL, height, width, bandwidth, label)를 JSON으로 전달
   - `onVideoPlay(src, preview)` — `<video>` `play`/`playing` 이벤트. 음소거+반복, 15초 미만, 아주 작은 영상은 `preview=true`(자동 연결 제외)
   - 1M OFF여도 감지·variant 전달은 계속 동작합니다(응답 원본은 그대로 통과).
@@ -63,7 +64,8 @@ YouTube 같은 웹사이트의 HLS(`.m3u8`) / DASH(`.mpd`) 영상 스트림을 �
 - 자동 연결은 디바운스(HLS/DASH 네트워크 감지 800ms, 재생 이벤트 450ms) 후 **URL당 1회**만 실행하며, 페이지 이동 시 상태를 초기화합니다.
 
 ### 3) `VideoPlayerActivity` (전용 플레이어, Media3 ExoPlayer 1.3.1)
-- `DefaultHttpDataSource.Factory`에 User-Agent · Referer · Cookie를 실어 `DefaultMediaSourceFactory` → ExoPlayer로 재생합니다.
+- `DefaultHttpDataSource.Factory`에 User-Agent · Referer · Origin · Accept · Accept-Language · Cookie(중복 제거 병합)를 실어 `DefaultMediaSourceFactory` → ExoPlayer로 재생합니다. `setAllowCrossProtocolRedirects(true)`, 연결/읽기 15초 타임아웃.
+- `PlaybackException`의 cause 체인에서 `HttpDataSource.InvalidResponseCodeException`을 찾아 실제 HTTP 코드(`responseCode`)와 실패 URL의 호스트를 오류 패널에 표시하고, 상단을 `HLS · 재생 실패 (HTTP 403)`로 바꿉니다. `브라우저로 보기`는 오류 URL을 자동 재오픈 블랙리스트에 넣고 1M ON 상태로 WebView 페이지를 다시 엽니다.
 - 화질 칩 → `DefaultTrackSelector.Parameters`의 `maxVideoSize`/`maxVideoBitrate`/`forceHighestSupportedBitrate` 변경 → 재생을 끊지 않고 즉시 트랙 재선택(HLS variant · DASH representation 전환).
 - `variantsJson`이 없으면 백그라운드 스레드로 마스터 `.m3u8`을 직접 받아 파싱합니다(리다이렉트 추적, 8초 타임아웃).
 - `onTracksChanged`에서 실제 선택된 트랙의 해상도·비트레이트를 상단에 표시하고, 비디오 트랙이 1개뿐이면 `단일 화질 · 화질 변경 불가`로 전환합니다.
@@ -75,8 +77,8 @@ YouTube 같은 웹사이트의 HLS(`.m3u8`) / DASH(`.mpd`) 영상 스트림을 �
 - `.github/workflows/build-apk.yml`: `main` 푸시 또는 수동 실행(`workflow_dispatch`) 시
   1. `node --check`로 `filter.js` 문법 검사
   2. `gradle --no-daemon assembleDebug`
-  3. `1Mbps-Browser-v1.1.0.apk`로 복사 후 Artifact 업로드
-  4. GitHub Release `v1.1.0`에 APK 업로드(없으면 생성, 있으면 덮어쓰기)
+  3. `1Mbps-Browser-v1.1.1.apk`로 복사 후 Artifact 업로드
+  4. GitHub Release `v1.1.1`에 APK 업로드(없으면 생성, 있으면 덮어쓰기)
 
 ## 📁 프로젝트 구조
 
@@ -87,7 +89,7 @@ app/src/main/
 │  ├─ MainActivity.java           # WebView 브라우저 + 툴바 + 영상 감지/자동 연결 + JS 브리지
 │  ├─ VideoPlayerActivity.java    # 전용 플레이어 (Media3 ExoPlayer, 화질 변경, 외부로 열기)
 │  └─ MediaUtils.java             # 미디어 URL 종류/MIME, HLS 마스터 파서, variant 선택 헬퍼
-├─ assets/filter.js               # HLS/DASH 저화질 필터 + 미디어/재생 감지 브리지 (v1.1.0)
+├─ assets/filter.js               # HLS/DASH 저화질 필터 + 미디어/재생 감지 브리지 (v1.1.1)
 ├─ assets/home.html               # 내장 시작 페이지
 ├─ res/layout/activity_main.xml        # 브라우저 툴바 (1M 토글 · 화질 칩 · 필터 배지 · 자동 토글 · ▶ 플레이어)
 ├─ res/layout/activity_video_player.xml # 플레이어 오버레이 (정보 · 화질 칩 · 탐색 바 · 외부로 열기)

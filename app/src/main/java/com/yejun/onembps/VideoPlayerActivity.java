@@ -23,6 +23,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
+import android.webkit.CookieManager;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -34,6 +35,7 @@ import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.Tracks;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
@@ -43,6 +45,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -73,6 +76,26 @@ public class VideoPlayerActivity extends Activity {
     public static final String EXTRA_MAX_HEIGHT = "maxHeight";
     public static final String EXTRA_MAX_BANDWIDTH = "maxBandwidth";
     public static final String EXTRA_VARIANTS_JSON = "variantsJson";
+    /** HTTP status the WebView page received for this stream (0 if unknown). */
+    public static final String EXTRA_HTTP_STATUS = "httpStatus";
+
+    // One-shot hand-off back to MainActivity (startActivity, not for-result).
+    private static volatile String sBrowserPlaybackUrl = null;
+    private static volatile String sFailedVideoUrl = null;
+
+    /** URL the user asked to play in the browser WebView with 1M ON (or null). */
+    public static String consumeBrowserPlaybackUrl() {
+        String u = sBrowserPlaybackUrl;
+        sBrowserPlaybackUrl = null;
+        return u;
+    }
+
+    /** Last video URL whose playback failed here (or null). */
+    public static String consumeFailedVideoUrl() {
+        String u = sFailedVideoUrl;
+        sFailedVideoUrl = null;
+        return u;
+    }
 
     private static final int ORIENT_AUTO = 0;
     private static final int ORIENT_LANDSCAPE = 1;
@@ -90,7 +113,11 @@ public class VideoPlayerActivity extends Activity {
     private ImageButton btnCenterPlay;
     private ImageButton btnPlayPause;
     private TextView txtPlayerInfo;
+    private View errorPanel;
     private TextView txtPlayerError;
+    private TextView btnErrorRetry;
+    private TextView btnErrorBrowser;
+    private TextView btnErrorExternal;
     private TextView btnRotate;
     private TextView btnExternal;
     private TextView txtPos;
@@ -113,14 +140,16 @@ public class VideoPlayerActivity extends Activity {
     private boolean singleQuality = false;
     private boolean seeking = false;
     private int orientationMode = ORIENT_AUTO;
+    private boolean hasPlayerError = false;
+    private int errorHttpCode = 0;
+    private int pageHttpStatus = 0;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private final Runnable hideOverlayRunnable = new Runnable() {
         @Override
         public void run() {
-            if (player != null && player.isPlaying()
-                    && txtPlayerError != null && txtPlayerError.getVisibility() != View.VISIBLE) {
+            if (player != null && player.isPlaying() && !hasPlayerError) {
                 controlsOverlay.setVisibility(View.GONE);
             }
         }
@@ -139,7 +168,7 @@ public class VideoPlayerActivity extends Activity {
         public void onPlaybackStateChanged(int state) {
             updatePlayPauseUi();
             if (state == Player.STATE_READY) {
-                if (txtPlayerError != null) txtPlayerError.setVisibility(View.GONE);
+                if (hasPlayerError) clearErrorState();
                 updateInfo(player != null ? player.getCurrentTracks() : null);
             } else if (state == Player.STATE_BUFFERING) {
                 updateInfo(player != null ? player.getCurrentTracks() : null);
@@ -164,19 +193,82 @@ public class VideoPlayerActivity extends Activity {
 
         @Override
         public void onPlayerError(PlaybackException error) {
-            String msg = error == null ? "알 수 없는 오류" : error.getErrorCodeName();
-            if (error != null && error.getMessage() != null && !error.getMessage().isEmpty()) {
-                msg = msg + "\n" + error.getMessage();
-            }
-            if (txtPlayerError != null) {
-                txtPlayerError.setText("재생할 수 없어요\n" + msg + "\n\n'↗ 외부로 열기'로 VLC·MX Player에서 열어보세요.");
-                txtPlayerError.setVisibility(View.VISIBLE);
-            }
-            if (controlsOverlay != null) controlsOverlay.setVisibility(View.VISIBLE);
-            handler.removeCallbacks(hideOverlayRunnable);
-            updateInfo(player != null ? player.getCurrentTracks() : null);
+            handlePlayerError(error);
         }
     };
+
+    /**
+     * Extracts the real HTTP status / failing host from the PlaybackException
+     * cause chain (HttpDataSource.InvalidResponseCodeException) and shows the
+     * dedicated error panel instead of text colliding with the center ▶ button.
+     */
+    private void handlePlayerError(PlaybackException error) {
+        String codeName = error == null ? "PLAYBACK_ERROR" : error.getErrorCodeName();
+        int httpCode = 0;
+        String responseMessage = "";
+        String failedUrl = videoUrl;
+        String causeMessage = "";
+        Throwable t = error;
+        int guard = 0;
+        while (t != null && guard++ < 16) {
+            if (t instanceof HttpDataSource.InvalidResponseCodeException) {
+                HttpDataSource.InvalidResponseCodeException ir =
+                        (HttpDataSource.InvalidResponseCodeException) t;
+                httpCode = ir.responseCode;
+                if (ir.responseMessage != null) responseMessage = ir.responseMessage;
+                if (ir.dataSpec != null && ir.dataSpec.uri != null) {
+                    failedUrl = ir.dataSpec.uri.toString();
+                }
+                break;
+            }
+            if (t instanceof HttpDataSource.HttpDataSourceException) {
+                HttpDataSource.HttpDataSourceException he = (HttpDataSource.HttpDataSourceException) t;
+                if (he.dataSpec != null && he.dataSpec.uri != null) {
+                    failedUrl = he.dataSpec.uri.toString();
+                }
+            }
+            if (t != error && causeMessage.isEmpty()
+                    && t.getMessage() != null && !t.getMessage().isEmpty()) {
+                causeMessage = t.getClass().getSimpleName() + ": " + t.getMessage();
+            }
+            t = t.getCause();
+        }
+
+        hasPlayerError = true;
+        errorHttpCode = httpCode;
+        sFailedVideoUrl = videoUrl;
+
+        String detail = MediaUtils.describePlaybackError(
+                codeName, httpCode, responseMessage, failedUrl, pageHttpStatus, causeMessage);
+        String full = detail
+                + "\n\n'브라우저로 보기'는 1M ON 저화질 필터로 웹 화면에서 그대로 재생해요.\n"
+                + "'↗ 외부로 열기'로 VLC·MX Player에서도 시도할 수 있어요.";
+        if (txtPlayerError != null) txtPlayerError.setText(full);
+        if (errorPanel != null) errorPanel.setVisibility(View.VISIBLE);
+        if (btnCenterPlay != null) btnCenterPlay.setVisibility(View.GONE);
+        if (controlsOverlay != null) controlsOverlay.setVisibility(View.VISIBLE);
+        handler.removeCallbacks(hideOverlayRunnable);
+        updateInfo(player != null ? player.getCurrentTracks() : null);
+    }
+
+    private void clearErrorState() {
+        hasPlayerError = false;
+        errorHttpCode = 0;
+        sFailedVideoUrl = null;
+        if (errorPanel != null) errorPanel.setVisibility(View.GONE);
+        updatePlayPauseUi();
+    }
+
+    private void retryPlayback() {
+        clearErrorState();
+        if (txtPlayerError != null) txtPlayerError.setText("");
+        releasePlayer();
+        initPlayer();
+        if ("hls".equals(videoKind) && variants.isEmpty()) fetchMasterAsync(videoUrl);
+        updateInfo(null);
+        showOverlay();
+        toast("다시 시도합니다");
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -195,6 +287,7 @@ public class VideoPlayerActivity extends Activity {
             enabledInitial = intent.getBooleanExtra(EXTRA_ENABLED, false);
             presetHeight = intent.getIntExtra(EXTRA_MAX_HEIGHT, 0);
             presetBandwidth = intent.getIntExtra(EXTRA_MAX_BANDWIDTH, 0);
+            pageHttpStatus = intent.getIntExtra(EXTRA_HTTP_STATUS, 0);
             variants = MediaUtils.variantsFromJson(intent.getStringExtra(EXTRA_VARIANTS_JSON));
         }
         videoKind = MediaUtils.mediaKind(videoUrl);
@@ -238,7 +331,11 @@ public class VideoPlayerActivity extends Activity {
         btnCenterPlay = findViewById(R.id.btnCenterPlay);
         btnPlayPause = findViewById(R.id.btnPlayPause);
         txtPlayerInfo = findViewById(R.id.txtPlayerInfo);
+        errorPanel = findViewById(R.id.errorPanel);
         txtPlayerError = findViewById(R.id.txtPlayerError);
+        btnErrorRetry = findViewById(R.id.btnErrorRetry);
+        btnErrorBrowser = findViewById(R.id.btnErrorBrowser);
+        btnErrorExternal = findViewById(R.id.btnErrorExternal);
         btnRotate = findViewById(R.id.btnRotate);
         btnExternal = findViewById(R.id.btnExternal);
         txtPos = findViewById(R.id.txtPos);
@@ -265,9 +362,33 @@ public class VideoPlayerActivity extends Activity {
         controlsOverlay.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                // While the error panel is shown, the overlay stays (back/top/bottom controls).
+                if (hasPlayerError) return;
                 // Tapping empty area of the overlay hides it.
                 handler.removeCallbacks(hideOverlayRunnable);
                 controlsOverlay.setVisibility(View.GONE);
+            }
+        });
+
+        btnErrorRetry.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                retryPlayback();
+            }
+        });
+
+        btnErrorBrowser.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                sBrowserPlaybackUrl = videoUrl;
+                finish();
+            }
+        });
+
+        btnErrorExternal.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openExternal();
             }
         });
 
@@ -331,16 +452,26 @@ public class VideoPlayerActivity extends Activity {
     // ---------- player setup ----------
 
     private void initPlayer() {
+        String ua = !userAgent.isEmpty() ? userAgent : defaultUserAgent();
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(15000)
-                .setReadTimeoutMs(15000);
-        if (!userAgent.isEmpty()) http.setUserAgent(userAgent);
+                .setReadTimeoutMs(15000)
+                .setUserAgent(ua);
 
+        // Browser-like headers: some stream hosts check Origin/Referer/Accept or
+        // reject ExoPlayer's default request. Applied to every playlist/segment request.
         Map<String, String> headers = new HashMap<>();
-        if (!pageUrl.isEmpty()) headers.put("Referer", pageUrl);
-        if (!cookies.isEmpty()) headers.put("Cookie", cookies);
-        if (!headers.isEmpty()) http.setDefaultRequestProperties(headers);
+        headers.put("Accept", "*/*");
+        headers.put("Accept-Language", "ko-KR,ko;q=0.9,en;q=0.8");
+        if (!pageUrl.isEmpty()) {
+            headers.put("Referer", pageUrl);
+            String origin = MediaUtils.originOfUrl(pageUrl);
+            if (!origin.isEmpty()) headers.put("Origin", origin);
+        }
+        String mergedCookies = collectMergedCookies();
+        if (!mergedCookies.isEmpty()) headers.put("Cookie", mergedCookies);
+        http.setDefaultRequestProperties(headers);
 
         trackSelector = new DefaultTrackSelector(this);
         applyQualityParameters();
@@ -361,6 +492,37 @@ public class VideoPlayerActivity extends Activity {
         player.prepare();
         updatePlayPauseUi();
         updateInfo(null);
+    }
+
+    private static String defaultUserAgent() {
+        return "Mozilla/5.0 (Linux; Android " + Build.VERSION.RELEASE
+                + ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+    }
+
+    /** Cookies passed from MainActivity + WebView CookieManager for the page and video URLs, deduped. */
+    private String collectMergedCookies() {
+        String videoCookies = null;
+        String pageCookies = null;
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            if (!videoUrl.isEmpty()) videoCookies = cm.getCookie(videoUrl);
+            if (!pageUrl.isEmpty()) pageCookies = cm.getCookie(pageUrl);
+        } catch (Exception ignored) {}
+        return MediaUtils.mergeCookieHeaders(cookies, videoCookies, pageCookies);
+    }
+
+    private void releasePlayer() {
+        if (player != null) {
+            try {
+                player.removeListener(playerListener);
+                player.release();
+            } catch (Exception ignored) {}
+            player = null;
+        }
+        if (playerView != null) {
+            try { playerView.setPlayer(null); } catch (Exception ignored) {}
+        }
     }
 
     /**
@@ -531,6 +693,13 @@ public class VideoPlayerActivity extends Activity {
 
     private void updateInfo(Tracks tracks) {
         if (txtPlayerInfo == null) return;
+        if (hasPlayerError) {
+            StringBuilder esb = new StringBuilder();
+            esb.append(MediaUtils.kindLabel(videoKind)).append(" · 재생 실패");
+            if (errorHttpCode > 0) esb.append(" (HTTP ").append(errorHttpCode).append(")");
+            txtPlayerInfo.setText(esb.toString());
+            return;
+        }
         String actual = tracks != null ? selectedVideoFormatText(tracks) : null;
         StringBuilder sb = new StringBuilder();
         if (actual != null) {
@@ -602,6 +771,9 @@ public class VideoPlayerActivity extends Activity {
 
     private void fetchMasterAsync(final String url) {
         if (url == null || url.isEmpty()) return;
+        final String reqCookies = collectMergedCookies();
+        final String reqOrigin = MediaUtils.originOfUrl(pageUrl);
+        final String reqUa = !userAgent.isEmpty() ? userAgent : defaultUserAgent();
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -613,10 +785,12 @@ public class VideoPlayerActivity extends Activity {
                     conn.setConnectTimeout(8000);
                     conn.setReadTimeout(8000);
                     conn.setInstanceFollowRedirects(true);
-                    if (!userAgent.isEmpty()) conn.setRequestProperty("User-Agent", userAgent);
+                    conn.setRequestProperty("User-Agent", reqUa);
                     if (!pageUrl.isEmpty()) conn.setRequestProperty("Referer", pageUrl);
-                    if (!cookies.isEmpty()) conn.setRequestProperty("Cookie", cookies);
+                    if (!reqOrigin.isEmpty()) conn.setRequestProperty("Origin", reqOrigin);
+                    if (!reqCookies.isEmpty()) conn.setRequestProperty("Cookie", reqCookies);
                     conn.setRequestProperty("Accept", "*/*");
+                    conn.setRequestProperty("Accept-Language", "ko-KR,ko;q=0.9,en;q=0.8");
                     int code = conn.getResponseCode();
                     if (code >= 200 && code < 300) {
                         if (conn.getURL() != null) finalUrl = conn.getURL().toString();
@@ -683,37 +857,52 @@ public class VideoPlayerActivity extends Activity {
         }
 
         String mime = MediaUtils.mimeForUrl(targetUrl, videoKind);
-        Intent view = new Intent(Intent.ACTION_VIEW);
-        view.setDataAndType(Uri.parse(targetUrl), mime);
         String title = "1Mbps 브라우저"
                 + (selectedHeight > 0 && !singleQuality ? (" · " + selectedHeight + "p") : "");
-        view.putExtra(Intent.EXTRA_TITLE, title);
-        view.putExtra("title", title);
 
         // Standard-ish header extras for players that read them (UA + Referer
         // only — cookies are never handed to third-party apps).
-        java.util.ArrayList<String> headerList = new java.util.ArrayList<>();
+        ArrayList<String> headerList = new ArrayList<>();
         if (!userAgent.isEmpty()) headerList.add("User-Agent: " + userAgent);
         if (!pageUrl.isEmpty()) headerList.add("Referer: " + pageUrl);
+
+        // 1) Specific MIME (application/x-mpegURL / application/dash+xml / video/mp4).
+        //    No queryIntentActivities pre-block: Android 11+ package visibility hid
+        //    real players, so attempt the launch and fall back on ActivityNotFoundException.
+        if (launchExternalView(targetUrl, mime, title, note, headerList, false)) return;
+
+        // 2) video/* with chooser — catches Samsung Video/Gallery and other players
+        //    that only advertise video/*.
+        if (launchExternalView(targetUrl, "video/*", title, note, headerList, true)) return;
+
+        toast("VLC·MX Player가 설치돼 있지 않아요.\nPlay 스토어에서 설치 후 다시 눌러 주세요.");
+    }
+
+    private boolean launchExternalView(String targetUrl, String mime, String title, String note,
+                                       ArrayList<String> headerList, boolean useChooser) {
+        Intent view = new Intent(Intent.ACTION_VIEW);
+        view.setDataAndType(Uri.parse(targetUrl), mime);
+        view.putExtra(Intent.EXTRA_TITLE, title);
+        view.putExtra("title", title);
         if (!headerList.isEmpty()) {
             view.putExtra("headers", headerList.toArray(new String[0]));
         }
         if (!pageUrl.isEmpty()) view.putExtra("Referer", pageUrl);
         if (!userAgent.isEmpty()) view.putExtra("User-Agent", userAgent);
-
         try {
-            List<ResolveInfo> targets = getPackageManager().queryIntentActivities(view, 0);
-            if (targets == null || targets.isEmpty()) {
-                toast("외부에서 열 수 있는 플레이어 앱이 없어요.\nVLC·MX Player 등을 설치해 주세요.");
-                return;
+            if (useChooser) {
+                List<ResolveInfo> targets = getPackageManager().queryIntentActivities(view, 0);
+                if (targets == null || targets.isEmpty()) return false;
+                startActivity(Intent.createChooser(view, "외부 플레이어로 열기 · " + note));
+            } else {
+                startActivity(view);
             }
-            Intent chooser = Intent.createChooser(view, "외부 플레이어로 열기 · " + note);
-            startActivity(chooser);
             toast("외부 플레이어로 여는 중: " + note);
+            return true;
         } catch (ActivityNotFoundException e) {
-            toast("외부 플레이어 앱이 없어요.\nVLC·MX Player 등을 설치해 주세요.");
+            return false;
         } catch (Exception e) {
-            toast("외부 플레이어로 열 수 없어요: " + e.getClass().getSimpleName());
+            return false;
         }
     }
 
@@ -742,7 +931,11 @@ public class VideoPlayerActivity extends Activity {
         if (btnCenterPlay != null) {
             btnCenterPlay.setImageResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
             boolean ended = player != null && player.getPlaybackState() == Player.STATE_ENDED;
-            btnCenterPlay.setVisibility(playing && !ended ? View.GONE : View.VISIBLE);
+            if (hasPlayerError) {
+                btnCenterPlay.setVisibility(View.GONE);
+            } else {
+                btnCenterPlay.setVisibility(playing && !ended ? View.GONE : View.VISIBLE);
+            }
         }
     }
 
@@ -883,16 +1076,7 @@ public class VideoPlayerActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
-        if (player != null) {
-            try {
-                player.removeListener(playerListener);
-                player.release();
-            } catch (Exception ignored) {}
-            player = null;
-        }
-        if (playerView != null) {
-            try { playerView.setPlayer(null); } catch (Exception ignored) {}
-        }
+        releasePlayer();
         super.onDestroy();
     }
 }

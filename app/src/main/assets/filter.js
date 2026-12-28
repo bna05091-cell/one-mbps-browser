@@ -1,5 +1,5 @@
 /*!
- * 1Mbps Browser — auto low-quality stream filter (assets/filter.js) v1.1.0
+ * 1Mbps Browser — auto low-quality stream filter (assets/filter.js) v1.1.1
  *
  * Injected into every page by the Android app (MainActivity). Pure ES5, no
  * external dependencies, and strictly fail-safe: any error or unexpected
@@ -21,6 +21,7 @@
  *
  * Page → app bridge (window.AndroidBridge, provided by the Android app):
  *   onMediaDetected(url, kind)             media stream URL seen (hls/dash/mp4/webm/mov)
+ *   onMediaResponse(url, kind, status)     same, with the HTTP status the page got (200 etc.)
  *   onHlsVariants(masterUrl, variantsJson) every variant of an HLS master playlist
  *   onVideoPlay(src, preview)              a <video> element started playing
  */
@@ -66,11 +67,16 @@
     return null;
   }
 
-  function reportMedia(url, kind) {
+  function reportMedia(url, kind, status) {
     try {
       var b = getBridge();
       if (!b || !url) return;
-      if (typeof b.onMediaDetected === 'function') b.onMediaDetected(String(url), String(kind || 'net'));
+      var st = (typeof status === 'number' && isFinite(status) && status > 0) ? Math.floor(status) : 0;
+      if (typeof b.onMediaResponse === 'function') {
+        b.onMediaResponse(String(url), String(kind || 'net'), st);
+      } else if (typeof b.onMediaDetected === 'function') {
+        b.onMediaDetected(String(url), String(kind || 'net'));
+      }
     } catch (e) {}
   }
 
@@ -455,12 +461,12 @@
     return uniq;
   }
 
-  function detectHlsVariants(text, url) {
+  function detectHlsVariants(text, url, status) {
     try {
       if (typeof text !== 'string' || text.indexOf('#EXT-X-STREAM-INF') === -1) return false;
       var variants = parseHlsVariants(text, url);
       if (!variants || variants.length === 0) return false;
-      reportMedia(url, 'hls');
+      reportMedia(url, 'hls', status);
       reportVariants(url, variants);
       return true;
     } catch (e) { return false; }
@@ -503,7 +509,7 @@
           try { resUrl = res.url || ''; } catch (e) {}
           var effUrl = resUrl || absReq;
           if (effUrl && looksLikeMediaUrl(effUrl)) {
-            try { reportMedia(effUrl, mediaKind(effUrl) || 'net'); } catch (e) {}
+            try { reportMedia(effUrl, mediaKind(effUrl) || 'net', res.status); } catch (e) {}
           }
           if (res.status && (res.status < 200 || res.status >= 300)) return res;
           if (!looksLikeManifestUrl(reqUrl) && !looksLikeManifestUrl(resUrl)
@@ -514,7 +520,7 @@
           return res.clone().text().then(function (text) {
             try {
               // Detection runs whether 1M mode is ON or OFF.
-              try { detectHlsVariants(text, effUrl); } catch (e) {}
+              try { detectHlsVariants(text, effUrl, res.status); } catch (e) {}
               if (!state.enabled) return res;
               var out = filterManifest(text);
               if (typeof out !== 'string' || out === text) return res;
@@ -560,6 +566,10 @@
         var resUrl = '';
         try { resUrl = xhr.responseURL || ''; } catch (e2) {}
         var effUrl = resUrl || absoluteUrl(url);
+        // Keep the page-observed HTTP status (200 OK etc.) for every media URL.
+        if (looksLikeMediaUrl(effUrl)) {
+          try { reportMedia(effUrl, mediaKind(effUrl) || 'net', status); } catch (e2) {}
+        }
         if (!looksLikeManifestUrl(url) && !looksLikeManifestUrl(resUrl) && !looksLikeManifestContentType(ct)) return;
         if (headerTooLarge(function (n) { return xhr.getResponseHeader(n); })) return;
         var text;
@@ -573,7 +583,7 @@
         }
         if (typeof text !== 'string' || !text) return;
         // Detection runs whether 1M mode is ON or OFF.
-        try { detectHlsVariants(text, effUrl); } catch (e) {}
+        try { detectHlsVariants(text, effUrl, status); } catch (e) {}
         if (!state.enabled) return;
         var out = filterManifest(text);
         if (typeof out === 'string' && out !== text) {
@@ -635,7 +645,7 @@
         this.__onembps_url = s;
         if (s) {
           var abs = absoluteUrl(s);
-          if (looksLikeMediaUrl(abs)) reportMedia(abs, mediaKind(abs) || 'net');
+          if (looksLikeMediaUrl(abs)) reportMedia(abs, mediaKind(abs) || 'net', 0);
         }
       } catch (e) {}
       return origOpen.apply(this, arguments);
@@ -873,7 +883,7 @@
     if (!window.__ONEMBPS_INSTALLED__) {
       window.__ONEMBPS_INSTALLED__ = true;
       if (typeof window.__ONEMBPS_COUNT__ !== 'number') window.__ONEMBPS_COUNT__ = 0;
-      window.__ONEMBPS_VERSION__ = '1.1.0';
+      window.__ONEMBPS_VERSION__ = '1.1.1';
       window.__ONEMBPS_SET__ = setSettings;
       setSettings(state.enabled, state.height, state.maxBps);
       try { patchFetch(); } catch (e) {}

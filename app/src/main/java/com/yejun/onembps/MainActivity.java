@@ -99,12 +99,15 @@ public class MainActivity extends Activity {
         String pageUrl;
         boolean preview;
         boolean played;
+        int httpStatus;
         long lastSeen;
         int seenCount;
     }
 
     private final List<MediaCandidate> recentMedia = new ArrayList<>();
     private final HashSet<String> autoOpenedUrls = new HashSet<>();
+    /** URLs whose dedicated-player playback failed; never auto-open them again. */
+    private final HashSet<String> failedAutoOpenUrls = new HashSet<>();
     private final HashMap<String, String> variantsByMaster = new HashMap<>();
     private Runnable pendingAutoOpen = null;
     private String pendingAutoOpenUrl = null;
@@ -181,7 +184,7 @@ public class MainActivity extends Activity {
         s.setBuiltInZoomControls(false);
         s.setDisplayZoomControls(false);
         s.setSupportZoom(true);
-        s.setUserAgentString(s.getUserAgentString() + " OneMbBrowser/1.0");
+        s.setUserAgentString(s.getUserAgentString() + " OneMbBrowser/1.1.1");
 
         webView.setBackgroundColor(0xFF0B1220);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -203,6 +206,11 @@ public class MainActivity extends Activity {
                         // main-frame navigation to another page: fresh media state
                         if (url.startsWith("http://") || url.startsWith("https://")
                                 || url.startsWith("file:")) {
+                            String oldHost = currentUrl == null ? "" : hostOf(currentUrl);
+                            String newHost = hostOf(url);
+                            if (!oldHost.isEmpty() && !newHost.isEmpty() && !oldHost.equals(newHost)) {
+                                failedAutoOpenUrls.clear();
+                            }
                             resetMediaState();
                         }
                     }
@@ -228,7 +236,7 @@ public class MainActivity extends Activity {
                                 handler.post(new Runnable() {
                                     @Override
                                     public void run() {
-                                        addOrUpdateCandidate(u, kind, null, false, false);
+                                        addOrUpdateCandidate(u, kind, null, false, false, 0);
                                     }
                                 });
                             }
@@ -575,7 +583,31 @@ public class MainActivity extends Activity {
                     }
                     if (k.isEmpty()) k = MediaUtils.mediaKind(url);
                     if (k.isEmpty()) return;
-                    addOrUpdateCandidate(url, k, null, false, false);
+                    addOrUpdateCandidate(url, k, null, false, false, 0);
+                }
+            });
+        }
+
+        /**
+         * Same as onMediaDetected but carries the HTTP status the WebView page
+         * actually received (e.g. 200 for an HLS master it already loaded).
+         */
+        @JavascriptInterface
+        public void onMediaResponse(final String url, final String kind, final int status) {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (url == null) return;
+                    String k = kind == null ? "" : kind.toLowerCase(Locale.ROOT);
+                    if (!"hls".equals(k) && !"dash".equals(k) && !"mp4".equals(k)
+                            && !"webm".equals(k) && !"mov".equals(k) && !"net".equals(k)) {
+                        k = MediaUtils.mediaKind(url);
+                    }
+                    if ("net".equals(k) || k.isEmpty()) {
+                        k = MediaUtils.mediaKind(url);
+                        if (k.isEmpty()) k = "net";
+                    }
+                    addOrUpdateCandidate(url, k, null, false, false, status);
                 }
             });
         }
@@ -668,7 +700,7 @@ public class MainActivity extends Activity {
     }
 
     private void addOrUpdateCandidate(String url, String kind, String variantsJson,
-                                      boolean fromPlay, boolean preview) {
+                                      boolean fromPlay, boolean preview, int httpStatus) {
         if (url == null) return;
         if (!url.startsWith("http://") && !url.startsWith("https://")) return;
         if (isKnownVariant(url)) return; // variant playlists belong to their master
@@ -700,6 +732,7 @@ public class MainActivity extends Activity {
         }
 
         existing.kind = kind;
+        if (httpStatus > 0) existing.httpStatus = httpStatus;
         if (variantsJson != null && !variantsJson.isEmpty()) {
             existing.variantsJson = variantsJson;
             variantsByMaster.put(url, variantsJson);
@@ -729,7 +762,7 @@ public class MainActivity extends Activity {
         variantsByMaster.put(masterUrl, variantsJson);
         MediaCandidate c = findCandidate(masterUrl);
         if (c == null) {
-            addOrUpdateCandidate(masterUrl, "hls", variantsJson, false, false);
+            addOrUpdateCandidate(masterUrl, "hls", variantsJson, false, false, 0);
             return;
         }
         c.variantsJson = variantsJson;
@@ -745,7 +778,7 @@ public class MainActivity extends Activity {
         boolean directMedia = direct.startsWith("http://") || direct.startsWith("https://");
         String kind = directMedia ? MediaUtils.mediaKind(direct) : "";
         if (directMedia && !kind.isEmpty() && !isKnownVariant(direct)) {
-            addOrUpdateCandidate(direct, kind, null, true, preview);
+            addOrUpdateCandidate(direct, kind, null, true, preview, 0);
             return;
         }
         // MSE (blob:) or extension-less source: the manifest we already saw is the stream.
@@ -767,6 +800,7 @@ public class MainActivity extends Activity {
         if (pageIsError) return;
         if (currentUrl == null || currentUrl.startsWith("file:") || currentUrl.startsWith("about:")) return;
         if (autoOpenedUrls.contains(c.url)) return;
+        if (failedAutoOpenUrls.contains(c.url)) return;
         if (!isActivityResumed) return;
         final String targetUrl = c.url;
         if (pendingAutoOpen != null) handler.removeCallbacks(pendingAutoOpen);
@@ -780,6 +814,7 @@ public class MainActivity extends Activity {
                 MediaCandidate cur = findCandidate(targetUrl);
                 if (cur == null || cur.preview) return;
                 if (autoOpenedUrls.contains(targetUrl)) return;
+                if (failedAutoOpenUrls.contains(targetUrl)) return;
                 autoOpenedUrls.add(targetUrl);
                 openPlayer(cur);
             }
@@ -805,6 +840,7 @@ public class MainActivity extends Activity {
             i.putExtra(VideoPlayerActivity.EXTRA_ENABLED, enabled);
             i.putExtra(VideoPlayerActivity.EXTRA_MAX_HEIGHT, PRESET_HEIGHT[presetIndex]);
             i.putExtra(VideoPlayerActivity.EXTRA_MAX_BANDWIDTH, PRESET_BPS[presetIndex]);
+            i.putExtra(VideoPlayerActivity.EXTRA_HTTP_STATUS, c.httpStatus);
             String vj = c.variantsJson != null ? c.variantsJson : variantsByMaster.get(c.url);
             if (vj != null && !vj.isEmpty()) {
                 i.putExtra(VideoPlayerActivity.EXTRA_VARIANTS_JSON, vj);
@@ -1174,6 +1210,26 @@ public class MainActivity extends Activity {
         super.onResume();
         isActivityResumed = true;
         if (webView != null) webView.onResume();
+
+        // Returning from the dedicated player: remember failures so the same
+        // stream never auto-opens again, and honour "브라우저로 보기".
+        String failedUrl = VideoPlayerActivity.consumeFailedVideoUrl();
+        if (failedUrl != null && !failedUrl.isEmpty()) {
+            failedAutoOpenUrls.add(failedUrl);
+        }
+        String browserUrl = VideoPlayerActivity.consumeBrowserPlaybackUrl();
+        if (browserUrl != null && !browserUrl.isEmpty()) {
+            failedAutoOpenUrls.add(browserUrl);
+            if (!enabled) {
+                enabled = true;
+                persist();
+                updateUi();
+            }
+            pushSettings();
+            toast("브라우저에서 1M ON 저화질 모드로 재생합니다");
+            if (webView != null) webView.reload();
+        }
+
         badgePolling = true;
         handler.removeCallbacks(badgePoller);
         handler.postDelayed(badgePoller, 800);
